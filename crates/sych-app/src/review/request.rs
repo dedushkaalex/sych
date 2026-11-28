@@ -48,6 +48,9 @@ pub struct Request {
     /// `eval measure --replay`: discoveries of an earlier run to verify again, instead of a
     /// new search.
     pub replay: Option<Vec<Discovered>>,
+    /// Author description of the change (such as a pull request's title and body), used instead
+    /// of commit messages when `intent_file` is unset.
+    pub intent: Option<String>,
     /// The author's description of the change, instead of its commit messages.
     pub intent_file: Option<PathBuf>,
     /// Local CLI override for `.sych/config.yaml` `schema_lint.enabled`.
@@ -87,6 +90,7 @@ impl Request {
             deep: false,
             parent: None,
             replay: None,
+            intent: None,
             intent_file: None,
             schema_lint: None,
             db_dsn: None,
