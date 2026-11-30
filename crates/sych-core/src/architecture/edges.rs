@@ -39,7 +39,7 @@ fn has_source_ext(pattern: &str) -> bool {
     })
 }
 
-fn module_candidates(tree: &Tree, ancestor: NodeId) -> Vec<String> {
+fn module_candidates(tree: &Tree, ancestor: NodeId, allow_crate: bool) -> Vec<String> {
     let display = tree.display(ancestor);
     let mut out = vec![display.replace("::", "/")];
     if let Some(pkg_id) = tree.package_of(ancestor) {
@@ -50,14 +50,19 @@ fn module_candidates(tree: &Tree, ancestor: NodeId) -> Vec<String> {
                 out.push(pkg_ident.replace("::", "/"));
             }
 
-            out.push("crate".to_owned());
+            if allow_crate {
+                out.push("crate".to_owned());
+            }
         } else if let Some(rel) = display
             .strip_prefix(pkg_raw)
             .and_then(|r| r.strip_prefix("::"))
         {
             let rel_slash = rel.replace("::", "/");
             out.push(rel_slash.clone());
-            out.push(format!("crate/{rel_slash}"));
+            if allow_crate {
+                out.push(format!("crate/{rel_slash}"));
+            }
+
             if pkg_ident != *pkg_raw {
                 out.push(format!("{}/{rel_slash}", pkg_ident.replace("::", "/")));
             }
@@ -67,7 +72,7 @@ fn module_candidates(tree: &Tree, ancestor: NodeId) -> Vec<String> {
     out
 }
 
-fn matches_module(tree: &Tree, node: NodeId, pattern: &str) -> bool {
+fn matches_module(tree: &Tree, node: NodeId, pattern: &str, allow_crate: bool) -> bool {
     let pat_slash = pattern.replace("::", "/");
     let pat_ident = pattern.split_once("::").and_then(|(first, rest)| {
         let ident = first.replace('-', "_");
@@ -84,7 +89,7 @@ fn matches_module(tree: &Tree, node: NodeId, pattern: &str) -> bool {
             break;
         }
 
-        for cand in module_candidates(tree, ancestor) {
+        for cand in module_candidates(tree, ancestor, allow_crate) {
             if glob_match(&pat_slash, &cand) {
                 return true;
             }
@@ -110,10 +115,39 @@ fn matches_endpoint(
     node: NodeId,
     file_path: Option<&str>,
     patterns: &[String],
+    allow_crate: bool,
 ) -> bool {
-    patterns
-        .iter()
-        .any(|p| file_path.is_some_and(|fp| glob_match(p, fp)) || matches_module(tree, node, p))
+    patterns.iter().any(|p| {
+        file_path.is_some_and(|fp| glob_match(p, fp)) || matches_module(tree, node, p, allow_crate)
+    })
+}
+
+fn matches_edge_endpoints(
+    tree: &Tree,
+    from_node: NodeId,
+    from_file: &str,
+    to_node: NodeId,
+    target_file: Option<&str>,
+    selectors: (&[String], &[String]),
+) -> bool {
+    let (from, to) = selectors;
+    if from_node == to_node {
+        let file_from = from.iter().any(|p| glob_match(p, from_file));
+        let file_to = target_file.is_some_and(|tf| to.iter().any(|p| glob_match(p, tf)));
+        return file_from && file_to && target_file != Some(from_file);
+    }
+
+    if matches_endpoint(tree, from_node, Some(from_file), from, false)
+        && matches_endpoint(tree, to_node, target_file, to, false)
+    {
+        return true;
+    }
+
+    let same_pkg = tree.package_of(from_node).is_some()
+        && tree.package_of(from_node) == tree.package_of(to_node);
+    same_pkg
+        && matches_endpoint(tree, from_node, Some(from_file), from, true)
+        && matches_endpoint(tree, to_node, target_file, to, true)
 }
 
 fn push_path(paths: &mut Vec<String>, path: &str) {
@@ -187,15 +221,14 @@ pub fn forbidden_edges(model: &Model, from: &[String], to: &[String]) -> Vec<Edg
             return;
         }
 
-        if from_node == to_node {
-            let file_from = from.iter().any(|p| glob_match(p, &source_file.path));
-            let file_to = target_file.is_some_and(|tf| to.iter().any(|p| glob_match(p, tf)));
-            if !(file_from && file_to && target_file != Some(source_file.path.as_str())) {
-                return;
-            }
-        } else if !matches_endpoint(tree, from_node, Some(&source_file.path), from)
-            || !matches_endpoint(tree, to_node, target_file, to)
-        {
+        if !matches_edge_endpoints(
+            tree,
+            from_node,
+            &source_file.path,
+            to_node,
+            target_file,
+            (from, to),
+        ) {
             return;
         }
 
@@ -310,5 +343,61 @@ mod tests {
             &["sych-core::infra".into()],
         );
         assert_eq!(hyphen_pkg, crate_style);
+    }
+
+    #[test]
+    fn crate_selectors_stay_intra_package_in_multi_crate_workspaces() {
+        let mut tree = Tree::new();
+        let pkg_core = tree.child(tree.root(), NodeKind::Package, "sych-core");
+        let core_api = tree.child(pkg_core, NodeKind::Module, "api");
+        let core_broker = tree.child(pkg_core, NodeKind::Module, "broker");
+
+        let pkg_app = tree.child(tree.root(), NodeKind::Package, "sych-app");
+        let app_api = tree.child(pkg_app, NodeKind::Module, "api");
+        let app_broker = tree.child(pkg_app, NodeKind::Module, "broker");
+
+        let mut sample = Sample::new();
+        sample.model.tree = tree;
+        sample.file(core_api, "crates/sych-core/src/api.rs", 10);
+        sample.file(core_broker, "crates/sych-core/src/broker.rs", 10);
+        sample.file(app_api, "crates/sych-app/src/api.rs", 10);
+        sample.file(app_broker, "crates/sych-app/src/broker.rs", 10);
+
+        let c_api_fn = sample.item(core_api, "handle_core", ItemKind::Function);
+        let c_brk_fn = sample.item(core_broker, "core_broker", ItemKind::Function);
+        let a_api_fn = sample.item(app_api, "handle_app", ItemKind::Function);
+        let a_brk_fn = sample.item(app_broker, "app_broker", ItemKind::Function);
+
+        // Cross-crate edges only: sych_core::api -> sych_app::broker and sych_app::api -> sych_core::broker.
+        sample.refer(c_api_fn, a_brk_fn);
+        sample.refer(a_api_fn, c_brk_fn);
+
+        let cross_only = forbidden_edges(
+            &sample.model,
+            &["crate::api".into()],
+            &["crate::broker".into()],
+        );
+        assert!(
+            cross_only.is_empty(),
+            "expected no intra-crate hit, got {cross_only:?}"
+        );
+
+        // Explicit cross-crate selector still catches sych_app::api -> sych_core::broker.
+        let explicit_cross = forbidden_edges(
+            &sample.model,
+            &["sych_app::api".into()],
+            &["sych_core::broker".into()],
+        );
+        assert_eq!(explicit_cross.len(), 1);
+
+        // Intra-crate edge sych_core::api -> sych_core::broker IS caught by crate:: selectors.
+        sample.refer(c_api_fn, c_brk_fn);
+        let intra = forbidden_edges(
+            &sample.model,
+            &["crate::api".into()],
+            &["crate::broker".into()],
+        );
+        assert_eq!(intra.len(), 1, "{intra:?}");
+        assert_eq!(intra[0].path, "crates/sych-core/src/api.rs");
     }
 }

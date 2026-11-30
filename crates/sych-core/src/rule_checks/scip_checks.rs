@@ -310,7 +310,9 @@ fn unseen_syntax_gaps(path: &RepoPath, facts: &RunFacts) -> Vec<String> {
                     "MACRO_UNEXPANDED: {}:{} ({})",
                     path, fact.code_ref.start_line, fact.detail
                 )),
-                SyntaxKind::DynamicDispatch | SyntaxKind::MonkeyPatch => Some(format!(
+                SyntaxKind::DynamicDispatch
+                | SyntaxKind::MonkeyPatch
+                | SyntaxKind::RuntimeRegistration => Some(format!(
                     "DYNAMIC_UNRESOLVED: {}:{} ({})",
                     path, fact.code_ref.start_line, fact.detail
                 )),

@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::broker::UNRESOLVED_IMPORT;
 use crate::config::EffectKind;
 use crate::effects::{LEDGER_GAPS, Resolution, effect_of};
 use crate::{CodeRef, RepoPath, RunFacts, SnapshotReader, SourceSide, SyntaxKind};
 
 use super::effect_checks::{
-    collect_inspected, entry_in_scope, matches_patterns, registry_changed_gaps,
-    syntax_and_file_gaps,
+    EffectMode, collect_inspected, entry_in_scope, matches_patterns, registry_changed_gaps,
+    syntax_and_file_gaps, ts_companion_unextracted,
 };
 use super::{EvalOutcome, Scope};
 
@@ -71,9 +72,14 @@ fn collect_head_effects(
                 fact.kind,
                 SyntaxKind::DynamicDispatch
                     | SyntaxKind::MonkeyPatch
+                    | SyntaxKind::RuntimeRegistration
+                    | SyntaxKind::InterfaceCall
                     | SyntaxKind::UnexpandedMacro
                     | SyntaxKind::InactiveCfg
-            ) {
+            ) || (fact.kind == SyntaxKind::Import
+                && fact.subject.as_deref() == Some(UNRESOLVED_IMPORT)
+                && fact.symbol.is_some())
+            {
                 dynamic_constructs.insert(key);
                 continue;
             }
@@ -214,7 +220,10 @@ pub(super) fn eval_require_companion(
         }
     }
 
-    for (code, note) in syntax_and_file_gaps(scope, facts, &mut inspected) {
+    let mode = EffectMode::RequireCompanion {
+        ts_unextracted_shape: ts_companion_unextracted(&all_patterns, &facts.ledger.registry),
+    };
+    for (code, note) in syntax_and_file_gaps(scope, facts, mode, &mut inspected) {
         unknown_code.get_or_insert(code);
         if !unknown_notes.contains(&note) {
             unknown_notes.push(note);

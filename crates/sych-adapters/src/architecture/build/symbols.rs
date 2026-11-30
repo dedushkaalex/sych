@@ -6,19 +6,13 @@ use std::collections::HashMap;
 use sych_core::Language;
 use sych_core::architecture::{FileId, ItemId, Model, NodeId, NodeKind};
 
+use super::modules::strip_ts_ext;
 use super::{ScipOccurrence, Symbol, Unit};
 
 fn push_unique(out: &mut Vec<String>, candidate: String) {
     if !candidate.is_empty() && !out.contains(&candidate) {
         out.push(candidate);
     }
-}
-
-fn strip_ts_ext(name: &str) -> &str {
-    let name = name.strip_suffix(".d.ts").unwrap_or(name);
-    name.rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .map_or(name, |(stem, _)| stem)
 }
 
 fn push_rust_pkg_forms(
@@ -85,6 +79,15 @@ fn rust_symbol_candidates(
         format!("{mod_path}::{item}")
     };
     push_rust_pkg_forms(out, pkg, &pkg_ident, same_crate, &with_mod);
+    if let Some(bare_macro) = item.strip_suffix('!') {
+        let with_mod_bare = with_mod.trim_end_matches('!');
+        push_rust_pkg_forms(out, pkg, &pkg_ident, same_crate, with_mod_bare);
+        if !mod_path.is_empty() {
+            push_rust_pkg_forms(out, pkg, &pkg_ident, same_crate, item);
+            push_rust_pkg_forms(out, pkg, &pkg_ident, same_crate, bare_macro);
+        }
+    }
+
     if let Some((enclosing_ty, _)) = item.split_once("::")
         && !enclosing_ty.starts_with('<')
     {

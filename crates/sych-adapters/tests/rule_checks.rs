@@ -17,12 +17,14 @@ use sych_core::{
 };
 
 mod common;
+#[path = "rule_checks/round2.rs"]
+mod round2;
 #[path = "rule_checks/wrapper_and_gaps.rs"]
 mod wrapper_and_gaps;
 
 use common::architecture::{LANGUAGES, fixture, fixture_dir, snapshot, sources};
 
-fn run_rule_checks(
+pub(crate) fn run_rule_checks(
     snap: &LocalSnapshot,
     rules_yaml: &str,
     scip_projects: Vec<ScipProject>,

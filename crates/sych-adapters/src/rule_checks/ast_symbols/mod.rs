@@ -5,15 +5,55 @@ mod scripting;
 
 use std::collections::BTreeMap;
 
+use proc_macro2::{Spacing, TokenStream, TokenTree};
 use sych_core::rule_checks::{AstFileSymbols, SymbolUse};
 use sych_core::{Language, RepoPath};
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit as SynVisit};
-use syn::{Expr, ImplItemFn, Item, ItemFn, TraitItemFn, Type, UseTree};
+use syn::{Block, Expr, ImplItemFn, Item, ItemFn, Macro, Token, TraitItemFn, Type, UseTree};
 use tree_sitter::Node;
 
 use crate::syntax::tree::{lines as ts_lines, named, parse as ts_parse, text as ts_text};
 use scripting::{extract_python, extract_ts};
+
+const STD_PRELUDE_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "compile_error",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "file",
+    "format",
+    "format_args",
+    "include",
+    "include_bytes",
+    "include_str",
+    "line",
+    "matches",
+    "module_path",
+    "option_env",
+    "panic",
+    "print",
+    "println",
+    "stringify",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
 
 pub(super) fn intersects(start: u32, end: u32, ranges: &[(u32, u32)]) -> bool {
     ranges.iter().any(|&(s, e)| s <= end && start <= e)
@@ -109,20 +149,14 @@ impl RustSymbols<'_> {
         }
     }
 
-    fn record_path(&mut self, syn_path: &syn::Path) {
-        let segs: Vec<String> = syn_path
-            .segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect();
+    fn record_segs(&mut self, segs: &[String], leading_colon: bool, line: u32, is_macro: bool) {
         let Some(first) = segs.first() else {
             return;
         };
-        let line = u32::try_from(syn_path.span().start().line).unwrap_or(1);
         let mut candidates = Vec::new();
         let joined = segs.join("::");
 
-        if let Some(target) = self.aliases.get(first) {
+        if !leading_colon && let Some(target) = self.aliases.get(first) {
             if segs.len() == 1 {
                 push_unique(&mut candidates, target.clone());
             } else {
@@ -133,17 +167,32 @@ impl RustSymbols<'_> {
         }
 
         if segs.len() > 1 {
-            let stripped = joined
-                .strip_prefix("crate::")
-                .or_else(|| joined.strip_prefix("::"))
-                .unwrap_or(&joined);
+            let stripped = joined.strip_prefix("crate::").unwrap_or(&joined);
             push_unique(&mut candidates, stripped.to_owned());
-            push_unique(&mut candidates, joined.clone());
+            push_unique(&mut candidates, joined);
             if segs.len() >= 3 {
                 push_unique(&mut candidates, segs[..segs.len() - 1].join("::"));
             }
         } else if candidates.is_empty() {
             push_unique(&mut candidates, joined);
+        }
+
+        if is_macro {
+            if segs.len() == 1
+                && !leading_colon
+                && !self.aliases.contains_key(first)
+                && STD_PRELUDE_MACROS.contains(&first.as_str())
+            {
+                push_unique(&mut candidates, format!("std::{first}"));
+            } else if segs.len() == 2 && matches!(first.as_str(), "std" | "core" | "alloc") {
+                push_unique(&mut candidates, segs[1].clone());
+                push_unique(&mut candidates, format!("std::{}", segs[1]));
+            }
+
+            let bangs: Vec<String> = candidates.iter().map(|c| format!("{c}!")).collect();
+            for b in bangs {
+                push_unique(&mut candidates, b);
+            }
         }
 
         self.uses.push(SymbolUse {
@@ -152,6 +201,98 @@ impl RustSymbols<'_> {
             in_changed_construct: self.in_changed(line),
             candidates,
         });
+    }
+
+    fn record_path(&mut self, syn_path: &syn::Path, is_macro: bool) {
+        let segs: Vec<String> = syn_path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let line = u32::try_from(syn_path.span().start().line).unwrap_or(1);
+        self.record_segs(&segs, syn_path.leading_colon.is_some(), line, is_macro);
+    }
+
+    fn visit_macro_tokens(&mut self, tokens: TokenStream) {
+        if tokens.is_empty() {
+            return;
+        }
+
+        if let Ok(args) = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone()) {
+            for arg in &args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+
+        if let Ok(args) = Punctuated::<Expr, Token![;]>::parse_terminated.parse2(tokens.clone())
+            && !args.is_empty()
+        {
+            for arg in &args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+
+        if let Ok(stmts) = Block::parse_within.parse2(tokens.clone()) {
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+            return;
+        }
+
+        self.scan_token_paths(tokens);
+    }
+
+    fn scan_token_paths(&mut self, tokens: TokenStream) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let is_double_colon = |idx: usize| -> bool {
+            matches!(
+                (trees.get(idx), trees.get(idx + 1)),
+                (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+                    if a.as_char() == ':' && a.spacing() == Spacing::Joint && b.as_char() == ':'
+            )
+        };
+        let mut i = 0;
+        while i < trees.len() {
+            if let TokenTree::Group(g) = &trees[i] {
+                self.visit_macro_tokens(g.stream());
+                i += 1;
+                continue;
+            }
+
+            let leading_colon =
+                is_double_colon(i) && matches!(trees.get(i + 2), Some(TokenTree::Ident(_)));
+            if leading_colon {
+                i += 2;
+            }
+
+            let TokenTree::Ident(first) = &trees[i] else {
+                i += 1;
+                continue;
+            };
+            let line = u32::try_from(first.span().start().line).unwrap_or(1);
+            let mut segs = vec![first.to_string()];
+            i += 1;
+            while is_double_colon(i) {
+                let Some(TokenTree::Ident(next)) = trees.get(i + 2) else {
+                    break;
+                };
+                segs.push(next.to_string());
+                i += 3;
+            }
+            let is_macro = matches!(
+                trees.get(i),
+                Some(TokenTree::Punct(p)) if p.as_char() == '!' && p.spacing() == Spacing::Alone
+            );
+            if is_macro {
+                i += 1;
+            }
+
+            if segs.len() > 1 || is_macro || self.aliases.contains_key(&segs[0]) {
+                self.record_segs(&segs, leading_colon, line, is_macro);
+            }
+        }
     }
 
     fn push_span(&mut self, span: proc_macro2::Span) {
@@ -182,7 +323,12 @@ impl<'ast> SynVisit<'ast> for RustSymbols<'_> {
 
         let tracked = matches!(
             it,
-            Item::Const(_) | Item::Static(_) | Item::Struct(_) | Item::Enum(_) | Item::Type(_)
+            Item::Const(_)
+                | Item::Static(_)
+                | Item::Struct(_)
+                | Item::Enum(_)
+                | Item::Type(_)
+                | Item::Macro(_)
         );
         if tracked {
             self.push_span(it.span());
@@ -213,26 +359,22 @@ impl<'ast> SynVisit<'ast> for RustSymbols<'_> {
     }
 
     fn visit_expr(&mut self, it: &'ast Expr) {
-        match it {
-            Expr::Path(p) => self.record_path(&p.path),
-            Expr::Macro(m) => {
-                self.record_path(&m.mac.path);
-                if let Some(last) = self.uses.last_mut() {
-                    let bang: Vec<String> =
-                        last.candidates.iter().map(|c| format!("{c}!")).collect();
-                    for b in bang {
-                        push_unique(&mut last.candidates, b);
-                    }
-                }
-            }
-            _ => {}
+        if let Expr::Path(p) = it {
+            self.record_path(&p.path, false);
         }
+
         visit::visit_expr(self, it);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        self.record_path(&mac.path, true);
+        self.visit_macro_tokens(mac.tokens.clone());
+        visit::visit_macro(self, mac);
     }
 
     fn visit_type(&mut self, it: &'ast Type) {
         if let Type::Path(p) = it {
-            self.record_path(&p.path);
+            self.record_path(&p.path, false);
         }
 
         visit::visit_type(self, it);

@@ -1,14 +1,24 @@
 //! Deterministic `effect` checks over [`EffectLedger`] and [`SyntaxFacts`].
 
+use std::slice;
+
+use crate::broker::UNRESOLVED_IMPORT;
 use crate::config::{EffectCheck, EffectKind};
-use crate::effects::{BindingStatus, LEDGER_GAPS, LedgerEntry, Resolution};
+use crate::effects::{BindingStatus, LEDGER_GAPS, LedgerEntry, RegistryBinding, Resolution};
 use crate::{
-    CodeRef, RepoPath, RunFacts, SnapshotReader, SourceSide, SyntaxKind, glob_match,
-    source_language,
+    CodeRef, Language, RepoPath, RunFacts, SnapshotReader, SourceSide, SyntaxFact, SyntaxKind,
+    glob_match, source_language,
 };
 
 use super::companion_checks::eval_require_companion;
 use super::{EvalOutcome, Scope, head_ref};
+
+#[derive(Clone, Copy)]
+pub(super) enum EffectMode {
+    RequireTransaction,
+    ForbidDetached,
+    RequireCompanion { ts_unextracted_shape: bool },
+}
 
 const UNSUPPORTED_EXTENSIONS: &[&str] = &[
     "java", "kt", "kts", "scala", "sc", "clj", "cljs", "cljc", "rb", "php", "cs", "swift", "c",
@@ -62,9 +72,99 @@ pub(super) fn entry_in_scope(entry: &LedgerEntry, scope: &Scope<'_>) -> bool {
             .any(|o| scope.unit_paths.contains(&o.code_ref.path))
 }
 
+pub(super) fn ts_companion_unextracted(patterns: &[String], registry: &[RegistryBinding]) -> bool {
+    const UNEXTRACTED_KINDS: [EffectKind; 4] = [
+        EffectKind::DbWrite,
+        EffectKind::Filesystem,
+        EffectKind::Event,
+        EffectKind::Other,
+    ];
+    patterns.iter().any(|p| {
+        let one = slice::from_ref(p);
+        if UNEXTRACTED_KINDS
+            .into_iter()
+            .any(|k| matches_patterns(k, "__probe__", None, one))
+        {
+            return true;
+        }
+
+        let prefixed = ["db_write:", "filesystem:", "event:", "other:"]
+            .iter()
+            .any(|pfx| p.starts_with(pfx));
+        prefixed
+            && !registry
+                .iter()
+                .any(|b| matches_patterns(b.kind, &b.symbol, Some(b.registry_id.as_str()), one))
+    })
+}
+
+fn language_effect_gap(
+    path_str: &str,
+    lang: Language,
+    mode: EffectMode,
+) -> Option<(String, String)> {
+    match (lang, mode) {
+        (Language::Rust, _) => Some((
+            LEDGER_GAPS[0].into(),
+            format!("{path_str}: Rust has no effect ledger extractor"),
+        )),
+        (Language::Typescript, EffectMode::RequireTransaction) => Some((
+            LEDGER_GAPS[0].into(),
+            format!("{path_str}: TypeScript/JavaScript has no transaction-scope effect extractor"),
+        )),
+        (Language::Typescript, EffectMode::ForbidDetached) => Some((
+            LEDGER_GAPS[0].into(),
+            format!("{path_str}: TypeScript/JavaScript has no detached-spawn effect extractor"),
+        )),
+        (
+            Language::Typescript,
+            EffectMode::RequireCompanion {
+                ts_unextracted_shape: true,
+            },
+        ) => Some((
+            LEDGER_GAPS[0].into(),
+            format!(
+                "{path_str}: TypeScript/JavaScript has no built-in db_write or filesystem effect extractor"
+            ),
+        )),
+        _ => None,
+    }
+}
+
+fn fact_effect_gap(path_str: &str, f: &SyntaxFact) -> Option<(String, String)> {
+    match f.kind {
+        SyntaxKind::DynamicDispatch
+        | SyntaxKind::MonkeyPatch
+        | SyntaxKind::RuntimeRegistration
+        | SyntaxKind::InterfaceCall => Some((
+            LEDGER_GAPS[0].into(),
+            format!(
+                "{path_str}:{}: dynamic or interface construct `{}` may hide effects",
+                f.code_ref.start_line, f.detail
+            ),
+        )),
+        SyntaxKind::UnexpandedMacro | SyntaxKind::InactiveCfg => Some((
+            LEDGER_GAPS[0].into(),
+            format!(
+                "{path_str}:{}: uninspected `{:?}` (`{}`)",
+                f.code_ref.start_line, f.kind, f.detail
+            ),
+        )),
+        SyntaxKind::Import if f.subject.as_deref() == Some(UNRESOLVED_IMPORT) => Some((
+            LEDGER_GAPS[0].into(),
+            format!(
+                "{path_str}:{}: unresolved import `{}` may hide effects",
+                f.code_ref.start_line, f.detail
+            ),
+        )),
+        _ => None,
+    }
+}
+
 pub(super) fn syntax_and_file_gaps(
     scope: &Scope<'_>,
     facts: &RunFacts,
+    mode: EffectMode,
     inspected: &mut Vec<CodeRef>,
 ) -> Vec<(String, String)> {
     let mut gaps = Vec::new();
@@ -76,6 +176,10 @@ pub(super) fn syntax_and_file_gaps(
         if let Some((lang, _)) = source_language(path_str) {
             if let Some(r) = head_ref_from_facts(facts, &side.path) {
                 inspected.push(r);
+            }
+
+            if let Some(gap) = language_effect_gap(path_str, lang, mode) {
+                gaps.push(gap);
             }
 
             let doc = facts
@@ -115,22 +219,8 @@ pub(super) fn syntax_and_file_gaps(
                 .iter()
                 .filter(|f| f.in_change && f.code_ref.path == side.path)
             {
-                match f.kind {
-                    SyntaxKind::DynamicDispatch | SyntaxKind::MonkeyPatch => gaps.push((
-                        LEDGER_GAPS[0].into(),
-                        format!(
-                            "{path_str}:{}: dynamic construct `{}` may hide effects",
-                            f.code_ref.start_line, f.detail
-                        ),
-                    )),
-                    SyntaxKind::UnexpandedMacro | SyntaxKind::InactiveCfg => gaps.push((
-                        LEDGER_GAPS[0].into(),
-                        format!(
-                            "{path_str}:{}: uninspected `{:?}` (`{}`)",
-                            f.code_ref.start_line, f.kind, f.detail
-                        ),
-                    )),
-                    _ => {}
+                if let Some(gap) = fact_effect_gap(path_str, f) {
+                    gaps.push(gap);
                 }
             }
         } else if path_str
@@ -293,7 +383,9 @@ fn eval_require_transaction(
         }
     }
 
-    for (code, note) in syntax_and_file_gaps(scope, facts, &mut inspected) {
+    for (code, note) in
+        syntax_and_file_gaps(scope, facts, EffectMode::RequireTransaction, &mut inspected)
+    {
         unknown_code.get_or_insert(code);
         if !unknown_notes.contains(&note) {
             unknown_notes.push(note);
@@ -380,7 +472,9 @@ fn eval_forbid_detached(
         }
     }
 
-    for (code, note) in syntax_and_file_gaps(scope, facts, &mut inspected) {
+    for (code, note) in
+        syntax_and_file_gaps(scope, facts, EffectMode::ForbidDetached, &mut inspected)
+    {
         unknown_code.get_or_insert(code);
         if !unknown_notes.contains(&note) {
             unknown_notes.push(note);
