@@ -17,6 +17,8 @@ use sych_core::{
 };
 
 mod common;
+#[path = "rule_checks/wrapper_and_gaps.rs"]
+mod wrapper_and_gaps;
 
 use common::architecture::{LANGUAGES, fixture, fixture_dir, snapshot, sources};
 
@@ -75,7 +77,7 @@ fn run_rule_checks(
         findings: &out.findings,
         candidates: &[],
         task_gaps: &[],
-        questions: &[],
+        questions: &out.questions,
         outcome: ExecutionOutcome::PlanExecuted,
         attention_threshold: DEFAULT_ATTENTION_THRESHOLD,
         now,
@@ -226,6 +228,36 @@ fn forbid_symbol_catches_scip_occurrences_across_all_four_languages() {
 fn scip_symbol_candidates_normalize_stdlib_and_package_descriptors() {
     let rust = scip_symbol_candidates(Language::Rust, "rust-analyzer cargo std 1.80.0 env/var().");
     assert!(rust.contains(&"std::env::var".to_owned()), "{rust:?}");
+
+    let hyphen = scip_symbol_candidates(
+        Language::Rust,
+        "rust-analyzer cargo tokio-util 0.7.0 codec/Framed#",
+    );
+    assert!(
+        hyphen.contains(&"tokio_util::codec::Framed".to_owned())
+            && hyphen.contains(&"tokio-util::codec::Framed".to_owned()),
+        "{hyphen:?}"
+    );
+
+    let dir = fixture_dir("rust", "smelly");
+    let (_repo, snap) = snapshot(&sources(&dir));
+    let scip_proj = rule_checks::scip_project_from_built(
+        &snap,
+        Language::Rust,
+        String::new(),
+        fixture(Language::Rust, "rust", "smelly"),
+        Vec::new(),
+    );
+    let crate_rules = "schema_version: 1\nrules:\n  - id: CRATE-EDGE\n    version: 1\n    title: crate selector edge\n    kind: invariant\n    required: true\n    severity_on_violation: high\n    owner: arch\n    statement: crate::app must not depend on crate::queue.\n    check:\n      kind: forbid_edge\n      from: [\"crate::app\"]\n      to: [\"crate::queue\"]\n  - id: CRATE-SYM\n    version: 1\n    title: crate selector symbol\n    kind: invariant\n    required: true\n    severity_on_violation: medium\n    owner: sec\n    statement: No crate::queue::Queue::new in app.\n    applies_to: { paths: [\"src/app.rs\"] }\n    check:\n      kind: forbid_symbol\n      languages: [rust]\n      symbols: [\"crate::queue::Queue::new\"]\n";
+    let (_, _, r_crate) = run_rule_checks(&snap, crate_rules, vec![scip_proj]);
+    assert_eq!(
+        r_crate.obligations[0].obligation.status,
+        ObligationStatus::Violated
+    );
+    assert_eq!(
+        r_crate.obligations[1].obligation.status,
+        ObligationStatus::Violated
+    );
 
     let go = scip_symbol_candidates(
         Language::Go,

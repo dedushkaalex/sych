@@ -9,9 +9,10 @@ use sych_core::analysis::{Discovered, PriorRevisionContext};
 use sych_core::broker::{ContextPackets, EvidencePacket, Limits};
 use sych_core::config::{Budgets, Rule, RuleException};
 use sych_core::db_schema::DbSchemaConfig;
+use sych_core::rule_checks::RuleChecksOutput;
 use sych_core::{
-    Assessment, Candidate, Evidence, EvidenceManifest, ExternalInputManifest, Finding,
-    PolicySnapshot, ReviewPlan, ReviewResult, RunFacts, SchemaVersion, Sha256Digest, Timestamp,
+    Candidate, Evidence, EvidenceManifest, ExternalInputManifest, PolicySnapshot, ReviewPlan,
+    ReviewResult, RunFacts, SchemaVersion, Sha256Digest, Timestamp,
 };
 use sych_storage::{
     ArtifactKind, LocalHeadPin, Partition, RunHandle, Storage, StorageError, StoreConfig,
@@ -54,10 +55,8 @@ pub(super) struct Session<'a> {
     pub(super) derived: Vec<Evidence>,
     /// Imported CI reports, frozen as external inputs.
     pub(super) external: Vec<Evidence>,
-    /// Deterministic invariant assessments evaluated before model passes.
-    pub(super) deterministic_assessments: &'a [Assessment],
-    /// Deterministic preference findings evaluated before model passes.
-    pub(super) deterministic_findings: &'a [Finding],
+    /// Deterministic invariant assessments, preference findings and non-blocking questions.
+    pub(super) deterministic: &'a RuleChecksOutput,
     pub(super) limits: Limits,
     /// The resolved route plan; `None` runs the fake adapter.
     pub(super) model: Option<&'a Routing>,

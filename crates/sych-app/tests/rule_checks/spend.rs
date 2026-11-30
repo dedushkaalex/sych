@@ -1,6 +1,7 @@
 //! Live loopback `OpenRouter` tests proving `check:` rules make zero model calls while
 //! prompt-evaluated rules record per-rule spend in `usage_summary.by_rule`.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,10 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
-use sych_core::{ObligationStatus, ReviewResult, decode};
+use sych_adapters::git::{LocalSnapshot, SnapshotRequest};
+use sych_core::lineage::{Decision, Prior, decide};
+use sych_core::{Coverage, ObligationStatus, ReviewResult, RunFacts, decode};
 use tempfile::TempDir;
 
-use crate::{ROOT, init_store, make_repo, run_fake_review, sych};
+use crate::{ROOT, git, init_store, make_repo, run_fake_review, sych};
 
 const CHECK_ONLY_RULES: &str = r#"
 schema_version: 1
@@ -403,4 +406,118 @@ rules:
         ObligationStatus::Unknown { reason_code, .. } if reason_code == "SCIP_INDEX_UNAVAILABLE"
     ));
     assert_eq!(status("SYM-VIOLATED-AST"), &ObligationStatus::Violated);
+}
+
+#[test]
+fn large_check_only_file_keeps_complete_coverage_on_live_route() {
+    let model = LoopbackOpenRouter::start();
+    let (store, cfg_str, db_url) = setup_live_store(&model.endpoint);
+
+    let mut big_body =
+        String::from("pub fn big(x: i32) -> i32 {\n    if x < 0 {\n        return 0;\n    }\n\n");
+    for i in 0..145 {
+        let _ = writeln!(
+            big_body,
+            "    let step_{i:03} = x.wrapping_add({i}) /* padding_to_exceed_16kb_initial_tokens_per_unit_0123456789abcdef0123456789abcdef0123456789abcdef */;"
+        );
+    }
+    big_body.push_str("    x\n}\n");
+    assert!(big_body.len() > 20_000);
+
+    let repo = make_repo(
+        "schema_version: 1\nreview:\n  profiles: [project_rules]\n",
+        CHECK_ONLY_RULES,
+        None,
+        &[("src/lib.rs", "pub fn big() {}\n")],
+        &[("src/lib.rs", &big_body)],
+    );
+    let out = sych(
+        store.path(),
+        &[
+            ("SYCH_DATABASE_URL", &db_url),
+            (
+                "SYCH_OPENROUTER_API_KEY",
+                "sk-or-v1-test-key-0123456789abcdef",
+            ),
+        ],
+        &[
+            "review",
+            "--config",
+            &cfg_str,
+            "--repo",
+            repo.path().to_str().expect("utf8"),
+            "--base",
+            "target",
+            "--head",
+            "HEAD",
+            "--models",
+            "cheap_api",
+            "--semantic",
+            "off",
+            "--exit-policy",
+            "strict",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).expect("report");
+    let res: ReviewResult = decode(&rep["review_result"].to_string()).expect("decode");
+    assert_eq!(model.calls(), Vec::new());
+    assert_eq!(res.coverage, Coverage::CompleteForScope);
+    assert_eq!(res.obligations[0].status, ObligationStatus::Supported);
+    assert!(
+        !res.unresolved_questions
+            .iter()
+            .any(|q| q.contains("UNSHOWN_CHANGE")),
+        "{:?}",
+        res.unresolved_questions
+    );
+}
+
+#[test]
+fn preference_check_parse_error_keeps_prior_finding_open_in_lineage() {
+    let store = init_store();
+    let pref_only = "schema_version: 1\nrules:\n  - id: ARCH-PREF-IF\n    version: 1\n    title: Blank line after if\n    kind: preference\n    required: false\n    severity_on_violation: low\n    owner: arch\n    statement: Blank line after if.\n    applies_to: { paths: [\"src/**\"] }\n    check: { kind: syntax, rule: blank_line_after_if }\n";
+    let pref_repo = make_repo(
+        "schema_version: 1\nreview:\n  profiles: [project_rules]\n",
+        pref_only,
+        None,
+        &[("src/lib.rs", "pub fn f() {}\n")],
+        &[(
+            "src/lib.rs",
+            "pub fn f(x: i32) -> i32 {\n    if x > 0 {\n        return x;\n    }\n    0\n}\n",
+        )],
+    );
+    let (_, r1) = run_fake_review(store.path(), pref_repo.path(), &[]);
+    let f1 = &r1.findings[0];
+    let prior = vec![Prior {
+        fingerprint: f1.fingerprint.to_string(),
+        category: f1.category,
+        rule_id: f1.rule_id.clone(),
+        path: Some("src/lib.rs".into()),
+    }];
+
+    fs::write(pref_repo.path().join("src/lib.rs"), "pub fn broken( {\n").expect("write");
+    git(pref_repo.path(), &["add", "-A"]);
+    git(pref_repo.path(), &["commit", "-q", "-m", "broken"]);
+    let snap2 = LocalSnapshot::capture(&SnapshotRequest {
+        repo: pref_repo.path(),
+        base: "target",
+        head: "HEAD",
+        diff_base: None,
+        max_blob_bytes: 1 << 20,
+    })
+    .expect("snap2");
+    let (_, r2) = run_fake_review(store.path(), pref_repo.path(), &[]);
+    assert_eq!(r2.coverage, Coverage::CompleteForScope);
+    assert!(matches!(
+        decide(&prior, &r2, &snap2.manifest, &RunFacts::default()).as_slice(),
+        [(_, Decision::Open { reason })] if reason == "the preference check could not evaluate the new snapshot"
+    ));
 }

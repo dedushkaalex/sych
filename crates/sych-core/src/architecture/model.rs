@@ -17,6 +17,12 @@ pub struct Model {
     pub references: Vec<Reference>,
     /// What each wrapper hands on. No chain of forwarders loops.
     pub wrappers: HashMap<ItemId, Wrapper>,
+    /// Re-exported item aliases (`reexport_item -> target_item`) from `pub use` / `export ... from`.
+    pub reexport_targets: HashMap<ItemId, ItemId>,
+    /// `(file, module, target_item)` for import/re-export occurrences inside `file`.
+    pub module_reexports: Vec<(FileId, NodeId, ItemId)>,
+    /// Modules imported or referenced by each file (`file -> Vec<NodeId>`).
+    pub file_imported_modules: HashMap<FileId, Vec<NodeId>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

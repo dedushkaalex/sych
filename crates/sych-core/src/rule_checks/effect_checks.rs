@@ -82,38 +82,55 @@ pub(super) fn syntax_and_file_gaps(
                 .syntax
                 .iter()
                 .find(|d| d.side == SourceSide::Head && d.language == lang);
-            if let Some(doc) = doc {
-                if let Some(status) = doc.files.get(path_str)
-                    && status != "ok"
-                {
-                    gaps.push((
-                        "SYNTAX_PARSE_FAILED".into(),
-                        format!("{path_str}: {status}"),
-                    ));
-                }
+            let Some(doc) = doc else {
+                gaps.push((
+                    LEDGER_GAPS[0].into(),
+                    format!("{path_str}: syntax facts did not run for {lang:?}"),
+                ));
+                continue;
+            };
+            match doc.files.get(path_str) {
+                None => gaps.push((
+                    LEDGER_GAPS[0].into(),
+                    format!("{path_str}: file is missing from syntax facts"),
+                )),
+                Some(status) if status != "ok" => gaps.push((
+                    "SYNTAX_PARSE_FAILED".into(),
+                    format!("{path_str}: {status}"),
+                )),
+                Some(_) => {}
+            }
 
-                for f in doc
-                    .facts
-                    .iter()
-                    .filter(|f| f.in_change && f.code_ref.path == side.path)
+            for lim in &doc.limitations {
+                if lim
+                    .strip_prefix(path_str)
+                    .is_some_and(|rest| rest.starts_with(':'))
                 {
-                    match f.kind {
-                        SyntaxKind::DynamicDispatch | SyntaxKind::MonkeyPatch => gaps.push((
-                            LEDGER_GAPS[0].into(),
-                            format!(
-                                "{path_str}:{}: dynamic construct `{}` may hide effects",
-                                f.code_ref.start_line, f.detail
-                            ),
-                        )),
-                        SyntaxKind::UnexpandedMacro | SyntaxKind::InactiveCfg => gaps.push((
-                            LEDGER_GAPS[0].into(),
-                            format!(
-                                "{path_str}:{}: uninspected `{:?}` (`{}`)",
-                                f.code_ref.start_line, f.kind, f.detail
-                            ),
-                        )),
-                        _ => {}
-                    }
+                    gaps.push((LEDGER_GAPS[0].into(), lim.clone()));
+                }
+            }
+
+            for f in doc
+                .facts
+                .iter()
+                .filter(|f| f.in_change && f.code_ref.path == side.path)
+            {
+                match f.kind {
+                    SyntaxKind::DynamicDispatch | SyntaxKind::MonkeyPatch => gaps.push((
+                        LEDGER_GAPS[0].into(),
+                        format!(
+                            "{path_str}:{}: dynamic construct `{}` may hide effects",
+                            f.code_ref.start_line, f.detail
+                        ),
+                    )),
+                    SyntaxKind::UnexpandedMacro | SyntaxKind::InactiveCfg => gaps.push((
+                        LEDGER_GAPS[0].into(),
+                        format!(
+                            "{path_str}:{}: uninspected `{:?}` (`{}`)",
+                            f.code_ref.start_line, f.kind, f.detail
+                        ),
+                    )),
+                    _ => {}
                 }
             }
         } else if path_str

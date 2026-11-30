@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::glob_match;
 
 use super::graph::Graph;
-use super::model::{FileId, ItemId, ItemKind, Model};
+use super::model::{FileId, ItemId, ItemKind, Model, Wrapper};
 use super::tree::{NodeId, NodeKind, Tree};
 
 /// One resolved reference or wrapper-forwarded use crossing a forbidden `(from, to)` boundary.
@@ -16,6 +16,8 @@ pub struct EdgeViolation {
     pub from_module: String,
     pub to_module: String,
     pub item: String,
+    /// Repository paths along the edge: caller file, wrapper/re-export files, and target file.
+    pub involved_paths: Vec<String>,
 }
 
 fn has_source_ext(pattern: &str) -> bool {
@@ -37,8 +39,40 @@ fn has_source_ext(pattern: &str) -> bool {
     })
 }
 
+fn module_candidates(tree: &Tree, ancestor: NodeId) -> Vec<String> {
+    let display = tree.display(ancestor);
+    let mut out = vec![display.replace("::", "/")];
+    if let Some(pkg_id) = tree.package_of(ancestor) {
+        let pkg_raw = &tree.node(pkg_id).name;
+        let pkg_ident = pkg_raw.replace('-', "_");
+        if ancestor == pkg_id {
+            if pkg_ident != *pkg_raw {
+                out.push(pkg_ident.replace("::", "/"));
+            }
+
+            out.push("crate".to_owned());
+        } else if let Some(rel) = display
+            .strip_prefix(pkg_raw)
+            .and_then(|r| r.strip_prefix("::"))
+        {
+            let rel_slash = rel.replace("::", "/");
+            out.push(rel_slash.clone());
+            out.push(format!("crate/{rel_slash}"));
+            if pkg_ident != *pkg_raw {
+                out.push(format!("{}/{rel_slash}", pkg_ident.replace("::", "/")));
+            }
+        }
+    }
+
+    out
+}
+
 fn matches_module(tree: &Tree, node: NodeId, pattern: &str) -> bool {
     let pat_slash = pattern.replace("::", "/");
+    let pat_ident = pattern.split_once("::").and_then(|(first, rest)| {
+        let ident = first.replace('-', "_");
+        (ident != first).then(|| format!("{ident}/{rest}").replace("::", "/"))
+    });
     let pat_dot = (!pattern.contains('/')
         && !pattern.contains("::")
         && pattern.contains('.')
@@ -50,26 +84,19 @@ fn matches_module(tree: &Tree, node: NodeId, pattern: &str) -> bool {
             break;
         }
 
-        let display = tree.display(ancestor);
-        let slash = display.replace("::", "/");
-        if glob_match(&pat_slash, &slash) {
-            return true;
-        }
+        for cand in module_candidates(tree, ancestor) {
+            if glob_match(&pat_slash, &cand) {
+                return true;
+            }
 
-        if let Some(dot) = &pat_dot
-            && glob_match(dot, &slash)
-        {
-            return true;
-        }
-
-        if let Some((_, rel)) = display.split_once("::") {
-            let rel_slash = rel.replace("::", "/");
-            if glob_match(&pat_slash, &rel_slash) {
+            if let Some(ident) = &pat_ident
+                && glob_match(ident, &cand)
+            {
                 return true;
             }
 
             if let Some(dot) = &pat_dot
-                && glob_match(dot, &rel_slash)
+                && glob_match(dot, &cand)
             {
                 return true;
             }
@@ -89,67 +116,132 @@ fn matches_endpoint(
         .any(|p| file_path.is_some_and(|fp| glob_match(p, fp)) || matches_module(tree, node, p))
 }
 
-/// Finds every forbidden edge from `from` to `to` in `model`, both direct references and uses
-/// seen through trivial forwarder/accessor wrappers in [`Graph`].
+fn push_path(paths: &mut Vec<String>, path: &str) {
+    if !path.is_empty() && !paths.iter().any(|p| p == path) {
+        paths.push(path.to_owned());
+    }
+}
+
+fn reexport_paths(model: &Model, from_file: FileId, target: ItemId, out: &mut Vec<String>) {
+    let Some(imported_mods) = model.file_imported_modules.get(&from_file) else {
+        return;
+    };
+    for &(reexport_file, reexport_mod, item) in &model.module_reexports {
+        if item == target
+            && reexport_file != from_file
+            && imported_mods.iter().any(|&m| {
+                model.tree.is_within(m, reexport_mod) || model.tree.is_within(reexport_mod, m)
+            })
+        {
+            push_path(out, &model.files[reexport_file.index()].path);
+        }
+    }
+}
+
+fn wrapper_chain_paths(model: &Model, start: ItemId, out: &mut Vec<String>) {
+    let mut at = start;
+    for _ in 0..=model.wrappers.len() {
+        if let Some(f) = model.items[at.index()].file {
+            push_path(out, &model.files[f.index()].path);
+        }
+
+        match model.wrappers.get(&at) {
+            Some(Wrapper::Forwarder { target, .. }) => at = *target,
+            Some(Wrapper::Accessor { .. }) | None => break,
+        }
+    }
+}
+
+/// Finds every forbidden edge from `from` to `to` in `model`, including direct references,
+/// re-exports, and uses seen through trivial forwarder/accessor wrappers in [`Graph`].
 pub fn forbidden_edges(model: &Model, from: &[String], to: &[String]) -> Vec<EdgeViolation> {
     let tree = &model.tree;
     let allow_test_from = from.iter().any(|p| p.to_ascii_lowercase().contains("test"));
     let mut found = BTreeSet::new();
 
-    let mut check_pair =
-        |from_file: FileId, line: u32, from_node: NodeId, ref_test: bool, target: ItemId| {
-            let source_file = &model.files[from_file.index()];
-            if !allow_test_from && (ref_test || source_file.test || tree.is_test(from_node)) {
+    let mut check_pair = |from_file: FileId,
+                          line: u32,
+                          from_node: NodeId,
+                          ref_test: bool,
+                          target: ItemId,
+                          extra_paths: &[String]| {
+        let source_file = &model.files[from_file.index()];
+        if !allow_test_from && (ref_test || source_file.test || tree.is_test(from_node)) {
+            return;
+        }
+
+        let item = &model.items[target.index()];
+        if item.kind == ItemKind::Impl {
+            return;
+        }
+
+        let to_node = item.owner;
+        let target_file = item.file.map(|f| model.files[f.index()].path.as_str());
+        if !allow_test_from
+            && (tree.is_test(to_node) || item.file.is_some_and(|f| model.files[f.index()].test))
+        {
+            return;
+        }
+
+        if from_node == to_node && item.file == Some(from_file) {
+            return;
+        }
+
+        if from_node == to_node {
+            let file_from = from.iter().any(|p| glob_match(p, &source_file.path));
+            let file_to = target_file.is_some_and(|tf| to.iter().any(|p| glob_match(p, tf)));
+            if !(file_from && file_to && target_file != Some(source_file.path.as_str())) {
                 return;
             }
+        } else if !matches_endpoint(tree, from_node, Some(&source_file.path), from)
+            || !matches_endpoint(tree, to_node, target_file, to)
+        {
+            return;
+        }
 
-            let item = &model.items[target.index()];
-            if item.kind == ItemKind::Impl {
-                return;
-            }
+        let mut involved = Vec::new();
+        push_path(&mut involved, &source_file.path);
+        for p in extra_paths {
+            push_path(&mut involved, p);
+        }
+        reexport_paths(model, from_file, target, &mut involved);
+        if let Some(tf) = target_file {
+            push_path(&mut involved, tf);
+        }
 
-            let to_node = item.owner;
-            let target_file = item.file.map(|f| model.files[f.index()].path.as_str());
-            if !allow_test_from
-                && (tree.is_test(to_node) || item.file.is_some_and(|f| model.files[f.index()].test))
-            {
-                return;
-            }
-
-            if from_node == to_node && item.file == Some(from_file) {
-                return;
-            }
-
-            // Within the same module node, only distinct file-glob matches count as a boundary.
-            if from_node == to_node {
-                let file_from = from.iter().any(|p| glob_match(p, &source_file.path));
-                let file_to = target_file.is_some_and(|tf| to.iter().any(|p| glob_match(p, tf)));
-                if !(file_from && file_to && target_file != Some(source_file.path.as_str())) {
-                    return;
-                }
-            } else if !matches_endpoint(tree, from_node, Some(&source_file.path), from)
-                || !matches_endpoint(tree, to_node, target_file, to)
-            {
-                return;
-            }
-
-            found.insert(EdgeViolation {
-                path: source_file.path.clone(),
-                line,
-                from_module: tree.display(from_node),
-                to_module: tree.display(to_node),
-                item: item.name.clone(),
-            });
-        };
+        found.insert(EdgeViolation {
+            path: source_file.path.clone(),
+            line,
+            from_module: tree.display(from_node),
+            to_module: tree.display(to_node),
+            item: item.name.clone(),
+            involved_paths: involved,
+        });
+    };
 
     for r in &model.references {
-        check_pair(r.file, r.line, r.from, r.test, r.item);
+        check_pair(r.file, r.line, r.from, r.test, r.item, &[]);
+        let mut cur = r.item;
+        let mut chain_paths = Vec::new();
+        for _ in 0..=model.reexport_targets.len() {
+            let Some(&next) = model.reexport_targets.get(&cur) else {
+                break;
+            };
+            if let Some(f) = model.items[cur.index()].file {
+                push_path(&mut chain_paths, &model.files[f.index()].path);
+            }
+
+            cur = next;
+            check_pair(r.file, r.line, r.from, r.test, cur, &chain_paths);
+        }
     }
 
     let graph = Graph::new(model);
     for usage in &graph.uses {
         let r = &model.references[usage.reference];
-        check_pair(r.file, r.line, r.from, r.test, usage.item);
+        let mut chain_paths = Vec::new();
+        wrapper_chain_paths(model, r.item, &mut chain_paths);
+        check_pair(r.file, r.line, r.from, r.test, usage.item, &chain_paths);
     }
 
     found.into_iter().collect()
@@ -158,17 +250,25 @@ pub fn forbidden_edges(model: &Model, from: &[String], to: &[String]) -> Vec<Edg
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::architecture::model::Wrapper;
     use crate::architecture::model::sample::Sample;
 
     #[test]
-    fn catches_direct_and_wrapper_forwarded_edges_across_module_and_path_notations() {
-        let mut sample = Sample::new();
-        let domain = sample.module("domain::orders");
-        let facade = sample.module("facade");
-        let infra = sample.module("infra::postgres");
+    fn catches_direct_wrapper_crate_and_hyphenated_edges() {
+        let mut tree = Tree::new();
+        let pkg = tree.child(tree.root(), NodeKind::Package, "sych-core");
+        let domain = tree.child(pkg, NodeKind::Module, "domain");
+        let orders = tree.child(domain, NodeKind::Module, "orders");
+        let facade = tree.child(pkg, NodeKind::Module, "facade");
+        let infra = tree.child(pkg, NodeKind::Module, "infra");
+        let postgres = tree.child(infra, NodeKind::Module, "postgres");
 
-        let query = sample.item(infra, "exec_raw", ItemKind::Function);
+        let mut sample = Sample::new();
+        sample.model.tree = tree;
+        sample.file(orders, "src/domain/orders.rs", 10);
+        sample.file(facade, "src/facade.rs", 10);
+        sample.file(postgres, "src/infra/postgres.rs", 10);
+
+        let query = sample.item(postgres, "exec_raw", ItemKind::Function);
         let forward = sample.item(facade, "run_db", ItemKind::Function);
         sample.model.wrappers.insert(
             forward,
@@ -178,30 +278,37 @@ mod tests {
             },
         );
         sample.refer(forward, query);
-
-        let create = sample.item(domain, "create_order", ItemKind::Function);
+        let create = sample.item(orders, "create_order", ItemKind::Function);
         sample.refer(create, forward);
 
-        let rust_style =
-            forbidden_edges(&sample.model, &["p::domain".into()], &["p::infra".into()]);
-        assert_eq!(rust_style.len(), 1, "{rust_style:?}");
-        assert_eq!(rust_style[0].path, "src/domain/orders.rs");
-        assert_eq!(rust_style[0].from_module, "p::domain::orders");
-        assert_eq!(rust_style[0].to_module, "p::infra::postgres");
-        assert_eq!(rust_style[0].item, "exec_raw");
-
-        let dotted_style = forbidden_edges(
+        let crate_style = forbidden_edges(
             &sample.model,
-            &["domain.**".into()],
-            &["infra.postgres".into()],
+            &["crate::domain".into()],
+            &["crate::infra".into()],
         );
-        assert_eq!(dotted_style, rust_style);
+        assert_eq!(crate_style.len(), 1, "{crate_style:?}");
+        assert_eq!(crate_style[0].path, "src/domain/orders.rs");
+        assert_eq!(
+            crate_style[0].involved_paths,
+            vec![
+                "src/domain/orders.rs",
+                "src/facade.rs",
+                "src/infra/postgres.rs"
+            ]
+        );
 
-        let path_style = forbidden_edges(
+        let underscore_pkg = forbidden_edges(
             &sample.model,
-            &["src/domain/**".into()],
-            &["src/infra/**".into()],
+            &["sych_core::domain".into()],
+            &["sych_core::infra::postgres".into()],
         );
-        assert_eq!(path_style, rust_style);
+        assert_eq!(underscore_pkg, crate_style);
+
+        let hyphen_pkg = forbidden_edges(
+            &sample.model,
+            &["sych-core::domain".into()],
+            &["sych-core::infra".into()],
+        );
+        assert_eq!(hyphen_pkg, crate_style);
     }
 }

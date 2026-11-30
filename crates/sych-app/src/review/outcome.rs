@@ -15,13 +15,13 @@ use sych_core::db_schema;
 use sych_core::model::{Limits as ModelLimits, Purpose};
 use sych_core::scan::scan;
 use sych_core::{
-    DEFAULT_ATTENTION_THRESHOLD, Evidence, EvidenceManifest, ExecutionOutcome,
-    ExternalInputManifest, Provenance, ReduceInput, ResultId, ReviewResult, RunInfo, Timestamp,
-    UsageSummary, finalize, reduce,
+    DEFAULT_ATTENTION_THRESHOLD, DiffManifest, Evidence, EvidenceManifest, ExecutionOutcome,
+    ExternalInputManifest, Provenance, ReduceInput, ResultId, ReviewResult, ReviewUnitId, RunInfo,
+    Timestamp, UsageSummary, finalize, reduce,
 };
 use sych_storage::{RunHandle, RunLedger, Storage};
 
-use crate::analysis::{Engine, Outcome, PassStatus};
+use crate::analysis::{DiscoveryScope, Engine, Outcome, PassStatus};
 use crate::backend::Routing;
 
 use super::checkpoints;
@@ -236,19 +236,27 @@ impl Session<'_> {
                 vec!["fake".into()],
             ),
         };
-        let mut all_assessments = self.deterministic_assessments.to_vec();
+        let mut all_assessments = self.deterministic.assessments.clone();
         all_assessments.extend(assessments);
         let assessments = context_limited(plan, packets, all_assessments);
         let mut task_gaps = analysis.map_or_else(Vec::new, |a| a.outcome.gaps.clone());
-        task_gaps.extend(context_gaps(packets));
-        // Only a run whose models searched the packets can have missed a changed line.
+        task_gaps.extend(self.packet_context_gaps(packets));
+        // Only a run whose models searched packets can have missed a changed line in a searched unit.
         if analysis.is_some() {
-            task_gaps.extend(unshown_changes(&self.snap.manifest, plan, packets));
+            let model_manifest = self.model_searched_manifest();
+            if !model_manifest.files.is_empty() {
+                task_gaps.extend(unshown_changes(&model_manifest, plan, packets));
+            }
         }
 
         task_gaps.extend(self.ci_gaps.iter().cloned());
         task_gaps.extend(architecture::gaps(&self.facts.architecture));
         task_gaps.extend(db_schema::gaps(&self.facts.db_schema));
+        let mut questions = self.deterministic.questions.clone();
+        if let Some(a) = analysis {
+            questions.extend(a.outcome.questions.iter().cloned());
+        }
+
         let findings = self.with_static(findings, now);
         let reduced = reduce(&ReduceInput {
             plan,
@@ -257,7 +265,7 @@ impl Session<'_> {
             findings: &findings,
             candidates,
             task_gaps: &task_gaps,
-            questions: analysis.map_or(&[][..], |a| &a.outcome.questions),
+            questions: &questions,
             outcome,
             attention_threshold: DEFAULT_ATTENTION_THRESHOLD,
             now,
@@ -287,6 +295,77 @@ pub(super) struct ModelAnalysis {
 }
 
 impl Session<'_> {
+    fn unit_uses_model_packets(&self, unit_id: ReviewUnitId) -> bool {
+        match self.discovery_scope {
+            DiscoveryScope::AllUnits => true,
+            DiscoveryScope::PromptRulesOnly => {
+                self.plan
+                    .obligations
+                    .iter()
+                    .any(|o| o.check.is_none() && o.obligation.review_unit_ids.contains(&unit_id))
+                    || self
+                        .plan
+                        .preferences
+                        .iter()
+                        .any(|p| p.check.is_none() && p.review_unit_ids.contains(&unit_id))
+            }
+        }
+    }
+
+    fn packet_context_gaps(&self, packets: &[EvidencePacket]) -> Vec<String> {
+        let model_packets: Vec<EvidencePacket> = packets
+            .iter()
+            .filter(|p| {
+                p.request.obligation_id.is_some()
+                    || p.request
+                        .review_unit_ids
+                        .iter()
+                        .any(|&u| self.unit_uses_model_packets(u))
+            })
+            .cloned()
+            .collect();
+        let mut gaps = context_gaps(&model_packets);
+        for lint_gap in packets
+            .iter()
+            .filter(|p| p.request.obligation_id.is_none())
+            .flat_map(|p| &p.gaps)
+            .filter(|g| g.starts_with("LINT_UNAVAILABLE:"))
+        {
+            if !gaps.contains(lint_gap) {
+                gaps.push(lint_gap.clone());
+            }
+        }
+        gaps
+    }
+
+    fn model_searched_manifest(&self) -> DiffManifest {
+        if self.discovery_scope == DiscoveryScope::AllUnits {
+            return self.snap.manifest.clone();
+        }
+
+        let files = self
+            .snap
+            .manifest
+            .files
+            .iter()
+            .filter(|f| {
+                let path = f.new.as_ref().or(f.old.as_ref()).map(|s| &s.path);
+                path.is_some_and(|p| {
+                    self.plan
+                        .scope
+                        .units
+                        .iter()
+                        .any(|u| u.paths.contains(p) && self.unit_uses_model_packets(u.id))
+                })
+            })
+            .cloned()
+            .collect();
+        DiffManifest {
+            files,
+            ..self.snap.manifest.clone()
+        }
+    }
+
     /// The model's `findings` and the deterministic ones, which stand beside them without a
     /// model: the security scan's and architecture review's. Computed, never written by a model.
     fn with_static(
@@ -295,7 +374,7 @@ impl Session<'_> {
         now: Timestamp,
     ) -> Vec<sych_core::Finding> {
         let mut out: Vec<_> = findings.to_vec();
-        out.extend(self.deterministic_findings.iter().cloned());
+        out.extend(self.deterministic.findings.iter().cloned());
         if self.security {
             out.extend(scan(
                 &self.snap.manifest,

@@ -2,7 +2,7 @@
 //! analysis, reduce and a durable result.
 
 use std::process::ExitCode;
-use std::{fs, io};
+use std::{fs, io, mem};
 
 use anyhow::Context;
 
@@ -458,7 +458,7 @@ fn execute(
         &effective.repository,
         &facts,
     );
-    let deterministic = evaluate_rule_checks(&RuleChecksInput {
+    let mut deterministic = evaluate_rule_checks(&RuleChecksInput {
         snapshot: &snap.snapshot,
         manifest: &snap.manifest,
         plan: &plan,
@@ -468,7 +468,7 @@ fn execute(
         language: effective.repository.config.review.language,
         now,
     });
-    derived.extend(deterministic.evidence);
+    derived.extend(mem::take(&mut deterministic.evidence));
     tracing::info!(
         units = plan.scope.units.len(),
         obligations = plan.obligations.len(),
@@ -503,8 +503,7 @@ fn execute(
         facts: &facts,
         derived,
         external,
-        deterministic_assessments: &deterministic.assessments,
-        deterministic_findings: &deterministic.findings,
+        deterministic: &deterministic,
         limits: Limits::from_settings(&effective.repository.config.context),
         model: model.as_ref(),
         budgets: &effective.server.budgets,

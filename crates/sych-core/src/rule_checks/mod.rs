@@ -77,6 +77,8 @@ pub struct RuleChecksOutput {
     pub assessments: Vec<Assessment>,
     pub findings: Vec<Finding>,
     pub evidence: Vec<Evidence>,
+    /// Non-blocking unresolved questions when a preference `check:` could not evaluate in full.
+    pub questions: Vec<String>,
 }
 
 /// Internal three-valued outcome of evaluating one matcher over a rule's matched scope.
@@ -441,39 +443,68 @@ fn evaluate_preference(
         return;
     };
     let scope = Scope::of(&pref.review_unit_ids, input.plan, input.manifest);
-    if let EvalOutcome::Violated {
-        violations,
-        limitations,
-    } = evaluate_one(check, &scope, input.facts, input.check_facts, input.reader)
-    {
-        let (code_refs, conditions) = dedup_violations(violations.clone());
-        let mut ev_ids = Vec::new();
-        if let Some(ev) = make_evidence(
-            input.snapshot,
-            EvidenceSpec {
-                rule_id: &pref.rule_id,
-                rule_version: pref.rule_version,
-                kind: pick_evidence_kind(&[], check),
-                completeness: Completeness::Partial,
-                status_label: "PREFERENCE_MATCHED",
-                code_refs,
-                conditions,
-                limitations: limitations.clone(),
-            },
-            input.now,
-        ) {
-            ev_ids.push(ev.id);
-            out.evidence.push(ev);
-        }
-
-        out.findings.extend(preference_findings(
-            pref,
-            check,
+    match evaluate_one(check, &scope, input.facts, input.check_facts, input.reader) {
+        EvalOutcome::Violated {
             violations,
-            &limitations,
-            &ev_ids,
-            input.language,
-        ));
+            limitations,
+        } => {
+            if !limitations.is_empty() {
+                out.questions.push(format!(
+                    "{}: partial; {}",
+                    pref.rule_id,
+                    limitations.join("; ")
+                ));
+            }
+
+            let (code_refs, conditions) = dedup_violations(violations.clone());
+            let mut ev_ids = Vec::new();
+            if let Some(ev) = make_evidence(
+                input.snapshot,
+                EvidenceSpec {
+                    rule_id: &pref.rule_id,
+                    rule_version: pref.rule_version,
+                    kind: pick_evidence_kind(&[], check),
+                    completeness: Completeness::Partial,
+                    status_label: "PREFERENCE_MATCHED",
+                    code_refs,
+                    conditions,
+                    limitations: limitations.clone(),
+                },
+                input.now,
+            ) {
+                ev_ids.push(ev.id);
+                out.evidence.push(ev);
+            }
+
+            out.findings.extend(preference_findings(
+                pref,
+                check,
+                violations,
+                &limitations,
+                &ev_ids,
+                input.language,
+            ));
+        }
+        EvalOutcome::Unknown {
+            reason_code,
+            next_evidence_needed,
+            limitations,
+        } => {
+            let detail = if limitations.is_empty() {
+                format!(
+                    "{}: {reason_code}; next: {next_evidence_needed}",
+                    pref.rule_id
+                )
+            } else {
+                format!(
+                    "{}: {reason_code}; next: {next_evidence_needed} ({})",
+                    pref.rule_id,
+                    limitations.join("; ")
+                )
+            };
+            out.questions.push(detail);
+        }
+        EvalOutcome::Supported { .. } | EvalOutcome::NotApplicable { .. } => {}
     }
 }
 

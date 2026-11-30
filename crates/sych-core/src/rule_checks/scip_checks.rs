@@ -89,16 +89,14 @@ fn scip_completeness_gap(project: &ScipProject, path: &str) -> Option<(&'static 
     })
 }
 
-pub(super) fn eval_forbid_edge(
+fn collect_scope_edge_violations(
     from: &[String],
     to: &[String],
     scope: &Scope<'_>,
     check_facts: &RuleCheckFacts,
     reader: &dyn SnapshotReader,
-) -> EvalOutcome {
+) -> Vec<(crate::CodeRef, String)> {
     let mut violations = Vec::new();
-    let mut partial_notes = Vec::new();
-
     for project in &check_facts.scip_projects {
         let Some(model) = &project.model else {
             continue;
@@ -111,12 +109,21 @@ pub(super) fn eval_forbid_edge(
             let Ok(edge_path) = edge.path.parse::<RepoPath>() else {
                 continue;
             };
-            // Report edges originating in the rule's matched scope.
-            if !scope.unit_paths.contains(&edge_path) {
+            let scope_involved = edge
+                .involved_paths
+                .iter()
+                .filter_map(|p| p.parse::<RepoPath>().ok())
+                .find(|p| scope.unit_paths.contains(p));
+            if !scope.unit_paths.contains(&edge_path) && scope_involved.is_none() {
                 continue;
             }
 
-            if let Some(code_ref) = head_ref(reader, &edge_path, edge.line, edge.line) {
+            let anchor = head_ref(reader, &edge_path, edge.line, edge.line).or_else(|| {
+                scope_involved
+                    .as_ref()
+                    .and_then(|p| head_ref(reader, p, 1, 1))
+            });
+            if let Some(code_ref) = anchor {
                 violations.push((
                     code_ref,
                     format!(
@@ -127,6 +134,18 @@ pub(super) fn eval_forbid_edge(
             }
         }
     }
+    violations
+}
+
+pub(super) fn eval_forbid_edge(
+    from: &[String],
+    to: &[String],
+    scope: &Scope<'_>,
+    check_facts: &RuleCheckFacts,
+    reader: &dyn SnapshotReader,
+) -> EvalOutcome {
+    let violations = collect_scope_edge_violations(from, to, scope, check_facts, reader);
+    let mut partial_notes = Vec::new();
 
     let mut source_files = 0usize;
     let mut inspected = Vec::new();
@@ -237,6 +256,13 @@ pub fn symbol_matches(candidate: &str, patterns: &[String]) -> bool {
             return true;
         }
 
+        if let Some((pkg, rest)) = p.trim().split_once("::") {
+            let ident = pkg.replace('-', "_");
+            if ident != pkg && glob_match(&normalize_symbol(&format!("{ident}::{rest}")), &cand) {
+                return true;
+            }
+        }
+
         if let Some(bare) = cand_bare
             && glob_match(&pat, bare)
         {
@@ -260,6 +286,16 @@ fn intersects(start: u32, end: u32, ranges: &[(u32, u32)]) -> bool {
 fn unseen_syntax_gaps(path: &RepoPath, facts: &RunFacts) -> Vec<String> {
     let mut out = Vec::new();
     for doc in facts.syntax.iter().filter(|d| d.side == SourceSide::Head) {
+        for lim in &doc.limitations {
+            if lim
+                .strip_prefix(path.as_str())
+                .is_some_and(|rest| rest.starts_with(':'))
+                && !out.contains(lim)
+            {
+                out.push(lim.clone());
+            }
+        }
+
         for fact in doc
             .facts
             .iter()
