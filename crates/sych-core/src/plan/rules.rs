@@ -191,6 +191,7 @@ fn obligation(
         exceptions: exceptions(rule, matched),
         contracts: Vec::new(),
         about_tests: false,
+        check: rule.check.clone(),
     }
 }
 
@@ -231,6 +232,8 @@ pub(super) fn preferences(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
+                severity_on_violation: r.severity_on_violation,
+                check: r.check.clone(),
                 review_unit_ids: matched.iter().map(|u| u.id).collect(),
                 contracts: contracts_of(r, policy),
                 exceptions: r.exceptions.clone(),

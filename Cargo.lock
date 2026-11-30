@@ -2845,6 +2845,7 @@ dependencies = [
  "sqlparser",
  "sqlx",
  "sych-core",
+ "sych-style",
  "syn 3.0.10",
  "tar",
  "tempfile",

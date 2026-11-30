@@ -7,12 +7,13 @@ use std::{fs, io};
 use anyhow::Context;
 
 use sych_adapters::git::{LocalHead, LocalSnapshot};
-use sych_adapters::{execution, syntax};
+use sych_adapters::{execution, rule_checks as adapter_checks, syntax};
 use sych_core::broker::Limits;
 use sych_core::config::{
     EffectiveConfig, PolicyFiles, PolicyInput, ReviewProfile, RuleException, ServerConfig,
     ServerInput, policy_diff,
 };
+use sych_core::rule_checks::{RuleCheckFacts, RuleChecksInput, evaluate_rule_checks};
 use sych_core::{
     Candidate, Coverage, Evidence, FileChange, PolicySnapshot, PolicySource, Recommendation,
     ReviewResult, RunFacts, SchemaVersion, SnapshotHeadKind, SourceSide, Timestamp,
@@ -22,6 +23,7 @@ use sych_core::{deploy, effects};
 use sych_storage::{RunHandle, StoreConfig};
 use tokio::sync::watch;
 
+use crate::analysis::DiscoveryScope;
 use crate::args::{ExitPolicy, ModelSelection, Switch};
 use crate::backend::{self, ResolveError, Routing};
 use crate::errors::{EXIT_INCOMPLETE, EXIT_VIOLATION, Failure};
@@ -35,6 +37,7 @@ mod outcome;
 mod request;
 mod schema;
 mod session;
+mod usage;
 
 pub use request::Request;
 use session::{Session, Stopped};
@@ -102,8 +105,14 @@ fn migration_changed(file: &FileChange) -> bool {
         .any(|side| is_migration_path(side.path.as_str()))
 }
 
-/// Facts, derived and external evidence, and the CI task gaps of a run.
-type Collected = (RunFacts, Vec<Evidence>, Vec<Evidence>, Vec<String>);
+/// Facts, rule-check facts, derived and external evidence, and the CI task gaps of a run.
+type Collected = (
+    RunFacts,
+    RuleCheckFacts,
+    Vec<Evidence>,
+    Vec<Evidence>,
+    Vec<String>,
+);
 
 /// Semantic (optional) and syntax facts of the snapshot with the evidence derived from them.
 /// Imported CI reports come back as external evidence.
@@ -135,21 +144,25 @@ fn derived_facts(
         .cloned()
         .chain(refused.iter().map(ToString::to_string))
         .collect();
-    let (facts, lint, architecture) = match args.semantic {
+    let need_scip = adapter_checks::needs_scip(&effective.repository.rules);
+    let (facts, lint, (architecture, scip_projects)) = match args.semantic {
         Switch::On => (
             semantic::collect_facts(snap, &effective.server.tooling)?,
             semantic::collect_lint(snap, &effective.server.tooling)?,
-            semantic::collect_architecture(
+            semantic::collect_architecture_with_scip(
                 snap,
                 &effective.server.tooling,
                 &effective.repository.config.architecture,
                 &effective.repository.config.review.fixture_paths,
+                need_scip,
             )?,
         ),
-        Switch::Off => (Vec::new(), Vec::new(), Vec::new()),
+        Switch::Off => (Vec::new(), Vec::new(), (Vec::new(), Vec::new())),
     };
     let effects = &effective.repository.effects;
     let syntax = syntax::collect(snap, effects);
+    let rule_check_facts =
+        adapter_checks::collect(snap, &effective.repository.rules, scip_projects);
     let ledger = effects::ledger(
         &snap.snapshot.id,
         &snap.manifest,
@@ -192,7 +205,7 @@ fn derived_facts(
         db_schema,
         schema_refs: schema::schema_refs(snap),
     };
-    Ok((facts, derived, external, ci_gaps))
+    Ok((facts, rule_check_facts, derived, external, ci_gaps))
 }
 
 /// The routing of `--models`, resolved with its credentials; `None` for `fake`.
@@ -429,7 +442,7 @@ fn execute(
         Some(fake) => fake.script(&snap, now).map_err(invalid_fake)?,
         None => Scripted::default(),
     };
-    let (facts, derived, external, ci_gaps) =
+    let (facts, rule_check_facts, mut derived, external, ci_gaps) =
         derived_facts(args, &snap, &effective, now).context("cannot collect facts")?;
     tracing::info!(
         semantic = facts.semantic.len(),
@@ -445,9 +458,22 @@ fn execute(
         &effective.repository,
         &facts,
     );
+    let deterministic = evaluate_rule_checks(&RuleChecksInput {
+        snapshot: &snap.snapshot,
+        manifest: &snap.manifest,
+        plan: &plan,
+        facts: &facts,
+        check_facts: &rule_check_facts,
+        reader: &snap,
+        language: effective.repository.config.review.language,
+        now,
+    });
+    derived.extend(deterministic.evidence);
     tracing::info!(
         units = plan.scope.units.len(),
         obligations = plan.obligations.len(),
+        deterministic_assessments = deterministic.assessments.len(),
+        deterministic_findings = deterministic.findings.len(),
         unreviewed = plan.unreviewed.len(),
         "plan fixed"
     );
@@ -455,6 +481,18 @@ fn execute(
         schema_version: SchemaVersion,
         provenance: effective.provenance,
         diff: policy_diff(&effective.repository, &trusted, &head, &effective.server),
+    };
+    let discovery_scope = if effective
+        .repository
+        .config
+        .review
+        .profiles
+        .iter()
+        .any(|p| *p != ReviewProfile::ProjectRules)
+    {
+        DiscoveryScope::AllUnits
+    } else {
+        DiscoveryScope::PromptRulesOnly
     };
     let session = Session {
         snap: &snap,
@@ -465,11 +503,14 @@ fn execute(
         facts: &facts,
         derived,
         external,
+        deterministic_assessments: &deterministic.assessments,
+        deterministic_findings: &deterministic.findings,
         limits: Limits::from_settings(&effective.repository.config.context),
         model: model.as_ref(),
         budgets: &effective.server.budgets,
         risk_audit: args.risk_audit,
         verify: args.verify,
+        discovery_scope,
         expansion_rounds: effective.repository.config.context.expansion_rounds,
         intent: intent(args, &snap)?,
         replay: args.replay.as_deref(),

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{RepositoryPolicy, RuleException};
+use crate::config::{RepositoryPolicy, RuleCheck, RuleException, RuleSeverity};
 use crate::{
     BLOB_TOO_LARGE, ContentKind, DiffManifest, FileChange, Obligation, PathGap, RepoPath,
     ReviewUnit, ReviewUnitId, RiskHint, RiskLevel, RunFacts, ScopeManifest, Severity, Sha256Digest,
@@ -35,6 +35,9 @@ pub struct PlannedObligation {
     /// evidence. Never set for a repository rule, whatever its id.
     #[serde(default)]
     pub about_tests: bool,
+    /// Optional deterministic matcher evaluated without model calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<RuleCheck>,
 }
 
 /// A repository preference (`RuleKind::Preference`) matched to review units of this change.
@@ -47,6 +50,10 @@ pub struct PlannedPreference {
     pub statement: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_on_violation: Option<RuleSeverity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<RuleCheck>,
     pub review_unit_ids: Vec<ReviewUnitId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contracts: Vec<(RepoPath, Sha256Digest, String)>,

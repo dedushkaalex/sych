@@ -10,8 +10,8 @@ use sych_core::broker::{ContextPackets, EvidencePacket, Limits};
 use sych_core::config::{Budgets, Rule, RuleException};
 use sych_core::db_schema::DbSchemaConfig;
 use sych_core::{
-    Candidate, Evidence, EvidenceManifest, ExternalInputManifest, PolicySnapshot, ReviewPlan,
-    ReviewResult, RunFacts, SchemaVersion, Sha256Digest, Timestamp,
+    Assessment, Candidate, Evidence, EvidenceManifest, ExternalInputManifest, Finding,
+    PolicySnapshot, ReviewPlan, ReviewResult, RunFacts, SchemaVersion, Sha256Digest, Timestamp,
 };
 use sych_storage::{
     ArtifactKind, LocalHeadPin, Partition, RunHandle, Storage, StorageError, StoreConfig,
@@ -20,6 +20,7 @@ use sych_storage::{
 use tokio::{signal, time};
 
 use super::Target;
+use crate::analysis::DiscoveryScope;
 use crate::backend::Routing;
 use crate::fake::Scripted;
 use crate::render::PolicyReview;
@@ -53,12 +54,18 @@ pub(super) struct Session<'a> {
     pub(super) derived: Vec<Evidence>,
     /// Imported CI reports, frozen as external inputs.
     pub(super) external: Vec<Evidence>,
+    /// Deterministic invariant assessments evaluated before model passes.
+    pub(super) deterministic_assessments: &'a [Assessment],
+    /// Deterministic preference findings evaluated before model passes.
+    pub(super) deterministic_findings: &'a [Finding],
     pub(super) limits: Limits,
     /// The resolved route plan; `None` runs the fake adapter.
     pub(super) model: Option<&'a Routing>,
     pub(super) budgets: &'a Budgets,
     pub(super) risk_audit: bool,
     pub(super) verify: bool,
+    /// Whether open-ended defect/nit discovery runs on batches without prompt rules.
+    pub(super) discovery_scope: DiscoveryScope,
     /// `context.expansion_rounds` of the trusted policy.
     pub(super) expansion_rounds: u32,
     /// `--intent-file`, else the change's commit messages: for the discovery, review and

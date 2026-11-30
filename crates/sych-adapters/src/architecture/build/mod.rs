@@ -5,7 +5,7 @@
 mod modules;
 mod wrappers;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sych_core::architecture::{
     File, FileId, Item, ItemId, ItemKind, Model, NodeId, NodeKind, Reference, Tree,
@@ -14,6 +14,18 @@ use sych_core::{Language, PathClass, classify};
 
 use super::scip::{Document, Index, Kind, Position, Symbol};
 use super::source::{self, Access, Definition, Plain, Pos, SourceFacts, Span};
+
+/// One resolved non-local SCIP symbol occurrence on `HEAD` with its enclosing definition span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScipOccurrence {
+    pub path: String,
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based inclusive `(start_line, end_line)` of the innermost enclosing definition, if any.
+    pub enclosing_lines: Option<(u32, u32)>,
+    pub in_import: bool,
+    pub candidates: Vec<String>,
+}
 
 /// The model, and what the index and the syntax left unknown.
 pub struct Built {
@@ -28,6 +40,10 @@ pub struct Built {
     pub unparsed: Vec<String>,
     /// What the index cannot see, once per kind.
     pub unknowns: Vec<&'static str>,
+    /// Repository-relative paths of documents present in the SCIP index.
+    pub indexed_paths: BTreeSet<String>,
+    /// Non-definition symbol occurrences (project and external) resolved by SCIP.
+    pub symbol_occurrences: Vec<ScipOccurrence>,
 }
 
 /// One indexed file: its document, text and syntax.
@@ -109,6 +125,7 @@ pub fn build(
     }
 
     let indexed: HashSet<&str> = units.iter().map(|u| u.document.path.as_str()).collect();
+    let indexed_paths: BTreeSet<String> = files.iter().map(|f| f.path.clone()).collect();
     let unindexed = sources.iter().filter(|s| !indexed.contains(s.as_str()));
     files.extend(layout_only(dir, unindexed, text, builder.tree.root()));
 
@@ -119,8 +136,10 @@ pub fn build(
     builder.parent_impls();
     let mut references = Vec::new();
     let mut accesses = Vec::new();
+    let mut symbol_occurrences = Vec::new();
     for unit in &units {
         builder.refer(unit, &files, &mut references, &mut accesses);
+        collect_symbol_occurrences(language, unit, &files, &mut symbol_occurrences);
     }
     let members = units.iter().map(|u| u.facts.members.len()).sum();
     // Rust's and Go's indexes are the compiler's: what they leave unresolved is outside the
@@ -131,14 +150,7 @@ pub fn build(
         unresolved(&units, &builder.items)
     };
     builder.mark_tests(&units, &mut files);
-    for reference in &mut references {
-        let holder_test = reference
-            .holder
-            .is_some_and(|h| builder.tree.is_test(builder.items[h.index()].owner));
-        reference.test |= files[reference.file.index()].test
-            || builder.tree.is_test(reference.from)
-            || holder_test;
-    }
+    mark_test_references(&builder, &files, &mut references);
     let wrappers = wrappers::wrappers(&builder, &units);
     let plain = builder.plain();
     wrappers::mark_copies(
@@ -160,6 +172,229 @@ pub fn build(
         members,
         unparsed,
         unknowns,
+        indexed_paths,
+        symbol_occurrences,
+    }
+}
+
+fn mark_test_references(builder: &Builder<'_>, files: &[File], references: &mut [Reference]) {
+    for reference in references {
+        let holder_test = reference
+            .holder
+            .is_some_and(|h| builder.tree.is_test(builder.items[h.index()].owner));
+        reference.test |= files[reference.file.index()].test
+            || builder.tree.is_test(reference.from)
+            || holder_test;
+    }
+}
+
+fn push_unique(out: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+fn strip_ts_ext(name: &str) -> &str {
+    let name = name.strip_suffix(".d.ts").unwrap_or(name);
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map_or(name, |(stem, _)| stem)
+}
+
+/// Normalized symbol spellings for a SCIP symbol string, covering both project and external
+/// (stdlib/dependency) symbols across Rust, Go, TypeScript/JavaScript and Python.
+pub fn scip_symbol_candidates(language: Language, raw_symbol: &str) -> Vec<String> {
+    let Ok(Some(symbol)) = Symbol::parse(raw_symbol) else {
+        return Vec::new();
+    };
+    symbol_candidates(language, &symbol)
+}
+
+fn rust_symbol_candidates(ns: &[&str], item: &str, pkg: &str, out: &mut Vec<String>) {
+    let mods: &[&str] = match ns {
+        ["lib" | "crate", rest @ ..] | ["bin" | "test" | "bench" | "example", _, rest @ ..] => rest,
+        other => other,
+    };
+    let mod_path = mods.join("::");
+    if item.is_empty() {
+        if !mod_path.is_empty() {
+            push_unique(out, format!("{pkg}::{mod_path}"));
+            push_unique(out, mod_path);
+        } else if !pkg.is_empty() {
+            push_unique(out, pkg.to_owned());
+        }
+
+        return;
+    }
+
+    let with_mod = if mod_path.is_empty() {
+        item.to_owned()
+    } else {
+        format!("{mod_path}::{item}")
+    };
+    if !pkg.is_empty() {
+        push_unique(out, format!("{pkg}::{with_mod}"));
+        if pkg == "core" || pkg == "alloc" {
+            push_unique(out, format!("std::{with_mod}"));
+        }
+    }
+
+    push_unique(out, with_mod);
+    if let Some((enclosing_ty, _)) = item.split_once("::")
+        && !enclosing_ty.starts_with('<')
+    {
+        let ty_with_mod = if mod_path.is_empty() {
+            enclosing_ty.to_owned()
+        } else {
+            format!("{mod_path}::{enclosing_ty}")
+        };
+        if !pkg.is_empty() {
+            push_unique(out, format!("{pkg}::{ty_with_mod}"));
+        }
+
+        push_unique(out, ty_with_mod);
+    }
+}
+
+fn ts_symbol_candidates(ns: &[&str], item: &str, pkg: &str, out: &mut Vec<String>) {
+    let mut mods: Vec<&str> = ns.iter().map(|n| strip_ts_ext(n)).collect();
+    if mods.last().copied() == Some("index") {
+        mods.pop();
+    }
+
+    let ns_slash = mods.join("/");
+    let bare_ns = ns_slash.strip_prefix("node:").unwrap_or(&ns_slash);
+    let is_node = pkg == "@types/node" || ns_slash.starts_with("node:");
+    let item_dot = item.replace("::", ".");
+    if item_dot.is_empty() {
+        push_unique(out, bare_ns.to_owned());
+        if is_node && !bare_ns.is_empty() {
+            push_unique(out, format!("node:{bare_ns}"));
+        }
+
+        return;
+    }
+
+    if bare_ns.is_empty()
+        || bare_ns == "lib.es5"
+        || bare_ns.starts_with("lib.")
+        || item_dot.contains('.')
+    {
+        push_unique(out, item_dot.clone());
+    }
+
+    if !bare_ns.is_empty() {
+        push_unique(out, format!("{bare_ns}.{item_dot}"));
+        if is_node {
+            push_unique(out, format!("node:{bare_ns}.{item_dot}"));
+        }
+
+        if let Some(short) = bare_ns.rsplit('/').next()
+            && short != bare_ns
+        {
+            push_unique(out, format!("{short}.{item_dot}"));
+        }
+    }
+
+    if !pkg.is_empty() && !pkg.starts_with("@types/") && pkg != "." {
+        push_unique(out, format!("{pkg}.{item_dot}"));
+    }
+}
+
+fn symbol_candidates(language: Language, symbol: &Symbol<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let ns = symbol.namespaces();
+    let item = symbol.item_name();
+    let pkg = symbol.package.as_ref();
+
+    match language {
+        Language::Rust => rust_symbol_candidates(&ns, &item, pkg, &mut out),
+        Language::Go => {
+            let pkg_path = ns.join("/");
+            let item_dot = item.replace("::", ".");
+            if item_dot.is_empty() {
+                push_unique(&mut out, pkg_path);
+            } else if pkg_path.is_empty() {
+                push_unique(&mut out, item_dot);
+            } else {
+                push_unique(&mut out, format!("{pkg_path}.{item_dot}"));
+                if let Some(short) = pkg_path.rsplit('/').next() {
+                    push_unique(&mut out, format!("{short}.{item_dot}"));
+                }
+
+                if let Some((recv, _)) = item_dot.split_once('.') {
+                    push_unique(&mut out, format!("{pkg_path}.{recv}"));
+                }
+            }
+        }
+        Language::Typescript => ts_symbol_candidates(&ns, &item, pkg, &mut out),
+        Language::Python => {
+            let ns_dot = ns.join(".");
+            let item_dot = item.replace("::", ".");
+            if item_dot.is_empty() {
+                push_unique(&mut out, ns_dot);
+            } else {
+                if ns_dot.is_empty() || ns_dot == "builtins" || item_dot.contains('.') {
+                    push_unique(&mut out, item_dot.clone());
+                }
+
+                if !ns_dot.is_empty() {
+                    push_unique(&mut out, format!("{ns_dot}.{item_dot}"));
+                    if let Some(stripped) = ns_dot
+                        .strip_prefix(pkg)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                    {
+                        push_unique(&mut out, format!("{stripped}.{item_dot}"));
+                    }
+                }
+
+                if let Some((cls, _)) = item_dot.split_once('.')
+                    && !ns_dot.is_empty()
+                {
+                    push_unique(&mut out, format!("{ns_dot}.{cls}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_symbol_occurrences(
+    language: Language,
+    unit: &Unit<'_>,
+    files: &[File],
+    out: &mut Vec<ScipOccurrence>,
+) {
+    let file_path = &files[unit.file.index()].path;
+    for (occurrence, pos) in unit.document.occurrences.iter().zip(&unit.positions) {
+        if occurrence.definition {
+            continue;
+        }
+
+        let Ok(Some(symbol)) = Symbol::parse(occurrence.symbol) else {
+            continue;
+        };
+        let candidates = symbol_candidates(language, &symbol);
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let in_import = unit.facts.imports.iter().any(|span| span.holds(*pos));
+        let enclosing_lines = unit
+            .facts
+            .definitions
+            .iter()
+            .filter(|d| d.extent.holds(*pos))
+            .min_by_key(|d| d.extent.end.line.saturating_sub(d.extent.start.line))
+            .map(|d| (d.extent.start.line + 1, d.extent.end.line + 1));
+
+        out.push(ScipOccurrence {
+            path: file_path.clone(),
+            line: pos.line + 1,
+            enclosing_lines,
+            in_import,
+            candidates,
+        });
     }
 }
 

@@ -5,7 +5,7 @@ use crate::config::EffectKind;
 use crate::{Language, SyntaxFact, SyntaxKind};
 
 /// The effect kind and target of a fact, `None` for shapes that are not effects.
-pub(super) fn effect_of(
+pub(crate) fn effect_of(
     fact: &SyntaxFact,
     language: Language,
     registry: &[RegistryBinding],

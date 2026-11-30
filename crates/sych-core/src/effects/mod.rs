@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use build::{bindings, ledger};
+pub(crate) use scope::effect_of;
 
 use crate::config::EffectKind;
 use crate::semantic::facts_evidence_id;
